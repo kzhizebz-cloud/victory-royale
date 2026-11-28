@@ -929,7 +929,8 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = allocate_staging(request.intermediate_size as usize)
+            .map_err(|hr| fail(hr, "allocating intermediate staging"))?;
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         Cow::Owned(packed)
@@ -1004,6 +1005,15 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::parse(&bytes).map_err(|e| e.to_string())
 }
 
+/// Request-owned staging fails through the queue's HRESULT path rather than
+/// aborting the process when the host cannot allocate a buffer.
+fn allocate_staging(size: usize) -> Result<Vec<u8>, HRESULT> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).map_err(|_| E_OUTOFMEMORY)?;
+    bytes.resize(size, 0);
+    Ok(bytes)
+}
+
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
 fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
@@ -1013,7 +1023,7 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Cow::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = allocate_staging(size)?;
     read_into(request, &mut bytes)?;
     Ok(Cow::Owned(bytes))
 }
@@ -1063,7 +1073,7 @@ fn read_file_into(request: &Request, out: &mut [u8], at: u64) -> Result<(), HRES
 /// that fails part way leaves the destination as a direct read would: the
 /// bytes before the failure landed, the rest did not.
 fn bounce_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
-    let mut beside = vec![0u8; bounce_bytes(out.len())];
+    let mut beside = allocate_staging(bounce_bytes(out.len()))?;
     let bound = beside.len();
     let mut done = 0;
     while done < out.len() {
@@ -1103,7 +1113,7 @@ fn into_destination(
         // Decode into host-owned memory first. A title mapping can disappear
         // while a worker is running; copying through the kernel reports that
         // instead of faulting this worker while it writes the destination.
-        let mut data = vec![0; len];
+        let mut data = allocate_staging(len)?;
         let written = fill(&mut data)?;
         if written > len {
             return Err(E_INVALIDARG);
@@ -1133,7 +1143,7 @@ fn into_destination(
         window.finish(written);
         return Ok(());
     }
-    let mut data = vec![0; len];
+    let mut data = allocate_staging(len)?;
     let n = fill(&mut data)?;
     if super::xmem::write_physical(pages, offset, &data[..n]) {
         Ok(())
@@ -1178,6 +1188,17 @@ mod tests {
 
     use super::*;
     use crate::modules::xgameruntime::{E_POINTER, IID_IUNKNOWN, method};
+
+    #[test]
+    fn staging_capacity_overflow_returns_out_of_memory() {
+        assert_eq!(allocate_staging(usize::MAX), Err(E_OUTOFMEMORY));
+    }
+
+    #[test]
+    fn staging_is_zeroed_and_empty_requests_need_no_allocation() {
+        assert!(allocate_staging(0).unwrap().is_empty());
+        assert_eq!(allocate_staging(257).unwrap(), vec![0; 257]);
+    }
 
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {
         // SAFETY: every object here starts with the runtime header.
