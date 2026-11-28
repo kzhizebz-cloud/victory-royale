@@ -3350,7 +3350,34 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             let shown = false;
             if !shown {
-                list.CopyResource(&back, texture);
+                // The source is a render target whose description can differ from
+                // the swap-chain back buffer (mips, array layers, sRGB family).
+                // CopyResource requires matching descriptions; copy subresource 0
+                // explicitly into the overlapping area instead, as capture::show
+                // already does for the diagnostic target.
+                let source = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: 0,
+                    },
+                };
+                let destination = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&back),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: 0,
+                    },
+                };
+                let source_desc = texture.GetDesc();
+                let back_desc = back.GetDesc();
+                let area = D3D12_BOX {
+                    right: source_desc.Width.min(back_desc.Width) as u32,
+                    bottom: source_desc.Height.min(back_desc.Height),
+                    back: 1,
+                    ..Default::default()
+                };
+                list.CopyTextureRegion(&destination, 0, 0, 0, &source, Some(&area));
             }
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
