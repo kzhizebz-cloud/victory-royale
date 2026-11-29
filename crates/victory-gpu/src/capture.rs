@@ -292,6 +292,168 @@ mod show_tests {
     }
 }
 
+#[cfg(test)]
+mod presented_tests {
+    use std::sync::atomic::AtomicU32;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    struct RestoreShown(Option<Arc<crate::resource::HostTexture>>);
+
+    impl Drop for RestoreShown {
+        fn drop(&mut self) {
+            *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = self.0.take();
+        }
+    }
+
+    fn target(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        color: [f32; 4],
+    ) -> (ID3D12Resource, ID3D12DescriptorHeap) {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let mut resource: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation; the description and out pointer are live.
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    None,
+                    &mut resource,
+                )
+                .unwrap();
+        }
+        let resource = resource.unwrap();
+        // SAFETY: the resource, descriptor heap and command list stay alive
+        // until the host has executed the clear and following copies.
+        let views = unsafe {
+            let views: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+            let handle = views.GetCPUDescriptorHandleForHeapStart();
+            host.device.CreateRenderTargetView(&resource, None, handle);
+            list.ClearRenderTargetView(handle, &color, None);
+            views
+        };
+        (resource, views)
+    }
+
+    fn verify_presented(selected_is_source: bool) {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipped presented readback: no D3D12 device");
+            return;
+        };
+        let commands = host.new_list().unwrap();
+        let list = &commands.list;
+        let (source, _source_views) = target(host, list, [0.0, 0.0, 0.0, 1.0]);
+        let (alternate, _alternate_views) = target(host, list, [1.0, 0.0, 0.0, 1.0]);
+        let (back, _back_views) = target(host, list, [0.0, 0.0, 1.0, 1.0]);
+        let selected = if selected_is_source {
+            &source
+        } else {
+            &alternate
+        };
+        let previous = SHOWN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(Arc::new(crate::resource::HostTexture {
+                texture: selected.clone(),
+                state: AtomicU32::new(D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32),
+            }));
+        let _restore = RestoreShown(previous);
+        // SAFETY: these live targets were just cleared on this open list.
+        unsafe {
+            list.ResourceBarrier(&[
+                crate::host::transition(
+                    &source,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ),
+                crate::host::transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                ),
+            ]);
+        }
+        let overridden = show(list, &back, &source);
+        assert_eq!(overridden, !selected_is_source);
+        if !overridden {
+            // SAFETY: matching live textures in their copy states.
+            unsafe {
+                list.CopyResource(&back, &source);
+            }
+        }
+        let observed = read_presented(&host.device, list, &back, true);
+        commands.close();
+        host.execute(&[&commands]);
+        let (buffer, footprint) = observed.capture.expect("presented capture");
+        let expected = if selected_is_source {
+            [0, 0, 0, 255]
+        } else {
+            [255, 0, 0, 255]
+        };
+        let mut data = std::ptr::null_mut();
+        // SAFETY: execution waited for all copies; each row lies within the
+        // readback footprint and the buffer remains mapped until the checks end.
+        unsafe {
+            buffer.Map(0, None, Some(&mut data)).unwrap();
+            for row in 0..4 {
+                let row = data
+                    .cast::<u8>()
+                    .add(row * footprint.Footprint.RowPitch as usize);
+                for x in 0..4 {
+                    assert_eq!(std::slice::from_raw_parts(row.add(x * 4), 4), expected);
+                }
+            }
+            buffer.Unmap(0, None);
+        }
+        assert_eq!(
+            observed.probe.and_then(|b| black(&b)),
+            Some(selected_is_source)
+        );
+    }
+
+    #[test]
+    fn capture_and_probe_read_the_visible_override_not_the_black_source() {
+        verify_presented(false);
+    }
+
+    #[test]
+    fn selecting_the_present_source_keeps_the_normal_copy_path() {
+        verify_presented(true);
+    }
+}
+
 /// The last render target bound that matches [`show_spec`].
 static SHOWN: std::sync::Mutex<Option<std::sync::Arc<crate::resource::HostTexture>>> =
     std::sync::Mutex::new(None);
@@ -300,11 +462,20 @@ static SHOWN: std::sync::Mutex<Option<std::sync::Arc<crate::resource::HostTextur
 /// `back` (in the copy-destination state); false (nothing recorded) without
 /// one or when the formats differ.
 /// shortcut: copies 1:1 without scaling or conversion; a blit shader would fit any target.
-pub(crate) fn show(list: &ID3D12GraphicsCommandList, back: &ID3D12Resource) -> bool {
+pub(crate) fn show(
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    source: &ID3D12Resource,
+) -> bool {
     let Some(shown) = SHOWN.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
         return false;
     };
     let texture = &shown.texture;
+    // The presenter already transitioned its source. Reusing its tracked
+    // pre-present state here would record a second, inconsistent barrier.
+    if texture == source {
+        return false;
+    }
     // SAFETY: live resources.
     let (d, b) = unsafe { (texture.GetDesc(), back.GetDesc()) };
     if d.Format != b.Format {
@@ -346,6 +517,43 @@ pub(crate) fn show(list: &ID3D12GraphicsCommandList, back: &ID3D12Resource) -> b
         }
     }
     true
+}
+
+pub(crate) struct PresentedReadback {
+    pub(crate) capture: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    pub(crate) probe: Option<ID3D12Resource>,
+}
+
+/// Reads the actual output after the normal copy or diagnostic override.
+/// `back` is a copy destination on entry and is returned to that state.
+pub(crate) fn read_presented(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    capture_frame: bool,
+) -> PresentedReadback {
+    // SAFETY: the presenter owns this live back buffer and open list; its
+    // preceding copy completed in command-list order before these reads.
+    unsafe {
+        list.ResourceBarrier(&[crate::host::transition(
+            back,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+    }
+    let capture = capture_frame
+        .then(|| read_back(device, list, back))
+        .flatten();
+    let probe = probe(device, list, back);
+    // SAFETY: the reads above leave the live back buffer as a copy source.
+    unsafe {
+        list.ResourceBarrier(&[crate::host::transition(
+            back,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )]);
+    }
+    PresentedReadback { capture, probe }
 }
 
 /// Notes a title texture the frame being built renders to or writes.

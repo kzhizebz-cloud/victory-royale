@@ -3346,18 +3346,19 @@ impl Host {
             ]);
             // Diagnostics: `VICTORY_SHOW_TARGET` shows one of the title's render targets instead.
             #[cfg(feature = "diagnostics")]
-            let shown = crate::capture::show(list, &back);
+            let shown = crate::capture::show(list, &back, texture);
             #[cfg(not(feature = "diagnostics"))]
             let shown = false;
             if !shown {
                 list.CopyResource(&back, texture);
             }
             #[cfg(feature = "diagnostics")]
-            let capture = crate::capture::wanted(frame)
-                .then(|| crate::capture::read_back(&self.device, list, texture))
-                .flatten();
-            #[cfg(feature = "diagnostics")]
-            let probe = crate::capture::probe(&self.device, list, texture);
+            let observed = crate::capture::read_presented(
+                &self.device,
+                list,
+                &back,
+                crate::capture::wanted(frame),
+            );
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             list.ResourceBarrier(&[
@@ -3371,7 +3372,7 @@ impl Host {
             p.copy.close();
             self.execute(&[&p.copy]);
             #[cfg(feature = "diagnostics")]
-            if let Some((buffer, footprint)) = capture {
+            if let Some((buffer, footprint)) = observed.capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
             let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
@@ -3404,7 +3405,7 @@ impl Host {
             }
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
-            return probe.and_then(|b| crate::capture::black(&b));
+            return observed.probe.and_then(|b| crate::capture::black(&b));
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
