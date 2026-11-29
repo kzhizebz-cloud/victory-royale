@@ -1496,6 +1496,15 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     }
     map.insert((address, *desc), out as usize);
     placed_views().insert(out as usize);
+    #[cfg(feature = "diagnostics")]
+    if map.len().is_power_of_two() {
+        let addresses = map
+            .keys()
+            .map(|(address, _)| address)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        tracing::info!(entries = map.len(), addresses, "placed texture cache keys");
+    }
     Some(out)
 }
 
