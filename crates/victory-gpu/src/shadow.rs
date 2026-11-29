@@ -90,34 +90,69 @@ impl UnchangedPages {
     }
 }
 
+/// Only idle snapshots are capped; a live GPU-write range may be larger.
+/// These are cache policy limits, not limits on title buffers or host RAM.
+const SNAPSHOT_POOL_BYTES: usize = 64 << 20;
+const SNAPSHOT_POOL_COUNT: usize = 8;
+
 /// Snapshot memory kept for reuse (already touched, so no page faults).
-static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static POOL: Mutex<SnapshotPool> = Mutex::new(SnapshotPool::new(SNAPSHOT_POOL_BYTES));
+
+struct SnapshotPool {
+    buffers: Vec<Vec<u8>>,
+    budget: usize,
+}
+
+impl SnapshotPool {
+    const fn new(budget: usize) -> Self {
+        Self {
+            buffers: Vec::new(),
+            budget,
+        }
+    }
+
+    fn take(&mut self, n: usize) -> Option<Vec<u8>> {
+        let fit = self
+            .buffers
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.capacity() >= n)
+            .min_by_key(|(_, v)| v.capacity())
+            .map(|(i, _)| i)?;
+        let mut v = self.buffers.swap_remove(fit);
+        v.clear();
+        Some(v)
+    }
+
+    fn put(&mut self, v: Vec<u8>) {
+        if v.capacity() == 0 || v.capacity() > self.budget {
+            return;
+        }
+        self.buffers.push(v);
+        self.buffers
+            .sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+        let (mut bytes, mut count) = (0, 0);
+        self.buffers.retain(|v| {
+            if count == SNAPSHOT_POOL_COUNT || v.capacity() > self.budget - bytes {
+                return false;
+            }
+            bytes += v.capacity();
+            count += 1;
+            true
+        });
+    }
+}
 
 /// An empty buffer with room for `n` bytes, from the pool if it has one.
 fn pooled(n: usize) -> Vec<u8> {
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let fit = pool
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| v.capacity() >= n)
-        .min_by_key(|(_, v)| v.capacity())
-        .map(|(i, _)| i);
-    let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
-    };
-    v.clear();
-    v
+    let cached = POOL.lock().unwrap_or_else(|e| e.into_inner()).take(n);
+    // Allocate outside the shared cache lock.
+    cached.unwrap_or_else(|| Vec::with_capacity(n))
 }
 
-/// Returns a snapshot buffer to the pool (at most 8 kept, the largest).
+/// Returns a snapshot buffer to the bounded idle pool, preferring large fits.
 fn give_back(v: Vec<u8>) {
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    if pool.len() > 8 {
-        pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-        pool.truncate(8);
-    }
+    POOL.lock().unwrap_or_else(|e| e.into_inner()).put(v);
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -722,6 +757,46 @@ pub(crate) fn near(va: u64) -> String {
 mod tests {
     use super::*;
     use std::ops::Range;
+
+    #[test]
+    fn idle_snapshots_stay_within_byte_and_count_budgets_during_churn() {
+        let mut pool = SnapshotPool::new(256);
+        for capacity in (1..=128).cycle().take(1024) {
+            pool.put(Vec::with_capacity(capacity));
+            assert!(pool.buffers.iter().map(Vec::capacity).sum::<usize>() <= 256);
+            assert!(pool.buffers.len() <= SNAPSHOT_POOL_COUNT);
+        }
+        let held = pool.buffers.iter().map(Vec::capacity).sum::<usize>();
+        pool.put(Vec::with_capacity(1024));
+        assert_eq!(pool.buffers.iter().map(Vec::capacity).sum::<usize>(), held);
+
+        let mut tiny = SnapshotPool::new(256);
+        for _ in 0..32 {
+            tiny.put(Vec::with_capacity(1));
+        }
+        assert_eq!(tiny.buffers.len(), SNAPSHOT_POOL_COUNT);
+    }
+
+    #[test]
+    fn idle_snapshots_reuse_the_smallest_fit_and_return_empty_buffers() {
+        let mut pool = SnapshotPool::new(256);
+        let mut medium = vec![7; 32];
+        let pointer = medium.as_mut_ptr();
+        pool.put(vec![1; 64]);
+        pool.put(medium);
+        pool.put(vec![2; 16]);
+        let reused = pool.take(24).expect("medium snapshot");
+        assert_eq!(reused.as_ptr(), pointer);
+        assert!(reused.is_empty());
+        assert!(reused.capacity() >= 32);
+        assert!(pool.take(128).is_none());
+        // Checked-out snapshots are live allocations, not idle cache entries.
+        let mut small = SnapshotPool::new(16);
+        small.put(reused);
+        assert!(small.take(24).is_none());
+        assert!(pool.take(24).is_some()); // the separate 64-byte snapshot
+        assert!(pool.take(24).is_none());
+    }
 
     #[test]
     fn concurrent_aligned_views_share_the_copy_refreshed_at_submission() {
