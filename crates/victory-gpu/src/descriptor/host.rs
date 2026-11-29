@@ -51,6 +51,9 @@ struct TexTracker {
     live_srvs: HashMap<usize, u32>,
     live_uavs: HashMap<usize, u32>,
     res_slots: HashMap<(usize, bool), HashSet<u32>>,
+    /// One strong reference per placed resource named by a fixed slot.
+    /// This lets the cache decide eviction from its reference count alone.
+    placed_pins: HashMap<usize, crate::object::Held>,
 }
 
 impl TexTracker {
@@ -75,6 +78,7 @@ impl TexTracker {
             live_srvs: HashMap::new(),
             live_uavs: HashMap::new(),
             res_slots: HashMap::new(),
+            placed_pins: HashMap::new(),
         }
     }
 
@@ -147,6 +151,9 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Mutex<Vec<Option<ID3D12Resource>>>,
+    /// Synthetic placed resources in dynamic slots. Fixed title slots are
+    /// guarded by `tex_tracker`; dynamic slots have no tracker entry.
+    placed_dynamic: Mutex<HashMap<u32, crate::object::Held>>,
     /// Slots requiring submission-time title-memory refresh (aliased structured
     /// SRV shadows, or a view's own copy when off an element of its host copy).
     refreshes: Mutex<HashMap<u32, SlotRefresh>>,
@@ -350,6 +357,7 @@ impl HostHeap {
             sampler,
             made: Mutex::new(vec![0; count as usize]),
             kept: Mutex::new(vec![None; (count + extra) as usize]),
+            placed_dynamic: Mutex::new(HashMap::new()),
             refreshes: Mutex::new(HashMap::new()),
             dynamic_slots: Mutex::new(super::DynamicSlots::new(extra as usize)),
             tex_tracker: Mutex::new(TexTracker::new(sampler, count)),
@@ -510,6 +518,14 @@ impl HostHeap {
         if !resources.is_empty() || !refreshes.is_empty() {
             crate::host::retire((resources, refreshes));
         }
+        let pins: Vec<_> = {
+            let mut placed = self
+                .placed_dynamic
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (first..end).filter_map(|i| placed.remove(&i)).collect()
+        };
+        drop(pins);
         self.dynamic_slots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -519,7 +535,9 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) -> bool {
-        let kept = make(view, self.cpu(index));
+        let placed = placed_texture(view);
+        let resolved = placed.as_ref().map_or(view, |p| &p.view);
+        let kept = make(resolved, self.cpu(index));
         if kept.is_none() {
             if self.sampler {
                 self.null_sampler(index);
@@ -529,6 +547,22 @@ impl HostHeap {
         }
         let made = kept.is_some();
         self.keep(index, kept.unwrap_or(Kept::Empty));
+        let old = {
+            let mut slots = self
+                .placed_dynamic
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if made {
+                if let Some(placed) = placed {
+                    slots.insert(index, placed._resource)
+                } else {
+                    slots.remove(&index)
+                }
+            } else {
+                slots.remove(&index)
+            }
+        };
+        drop(old);
         made
     }
 
@@ -790,10 +824,12 @@ impl HostHeap {
         if made[index as usize] != key {
             let later = !for_draw && view.is_buffer();
             made[index as usize] = if later { 0 } else { key };
+            let placed = (!later).then(|| placed_texture(&view)).flatten();
+            let resolved = placed.as_ref().map_or(&view, |p| &p.view);
             let kept = if later {
                 None
             } else {
-                make(&view, self.cpu(index))
+                make(resolved, self.cpu(index))
             };
             let made_ok = kept.is_some();
             let new_entry = match &kept {
@@ -807,6 +843,8 @@ impl HostHeap {
             }
             self.keep(index, kept.unwrap_or(Kept::Empty));
             self.track_slot(index, new_entry);
+            // Keep the placed resource alive until the slot is tracked.
+            drop(placed);
             // Close the race with `descriptor::forget` running between the initial
             // `view_at` lookup and `track_slot` before this heap's publication.
             if new_entry.is_some() && view_at(i, generation).is_none() {
@@ -868,6 +906,10 @@ impl HostHeap {
         if self.sampler {
             return;
         }
+        // Pin before acquiring the tracker lock: Resource::drop takes the
+        // placed membership lock before it invalidates heap trackers.
+        let new_pin =
+            new_entry.and_then(|(r, _, _)| crate::resource::pin_placed(r as crate::object::This));
         let mut tracker = self.tex_tracker.lock().unwrap_or_else(|e| e.into_inner());
         let Some(slot) = tracker.slot_res.get_mut(index as usize) else {
             return;
@@ -883,10 +925,22 @@ impl HostHeap {
         if let Some((res, is_uav, _)) = new_entry {
             tracker.add_entry(index, res, is_uav);
         }
+        let old_pin = old_entry.and_then(|(r, _, _)| {
+            if tracker.live_srvs.contains_key(&r) || tracker.live_uavs.contains_key(&r) {
+                None
+            } else {
+                tracker.placed_pins.remove(&r)
+            }
+        });
+        if let (Some((r, _, _)), Some(pin)) = (new_entry, new_pin) {
+            tracker.placed_pins.entry(r).or_insert(pin);
+        }
         tracker.generation += 1;
         if let Some((res, _, _)) = new_entry {
             tracker.record_change(res);
         }
+        drop(tracker);
+        drop(old_pin);
     }
 
     /// Removes all tracked references to `resource` when the title releases it,
@@ -918,6 +972,9 @@ impl HostHeap {
         if changed {
             tracker.generation += 1;
         }
+        let old_pin = tracker.placed_pins.remove(&resource);
+        drop(tracker);
+        drop(old_pin);
     }
 
     /// Current generation of tracked live textures in this heap.
@@ -1945,8 +2002,8 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             Some(Kept::Empty)
         }
         View::Placed(unordered, resource, desc) => {
-            if let Some(view) = placed_texture(view) {
-                return make(&view, at);
+            if let Some(placed) = placed_texture(view) {
+                return make(&placed.view, at);
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
@@ -1988,7 +2045,12 @@ pub(crate) fn placed_first_mip(view: &View) -> u32 {
 
 /// A shader view of a texture the title placed in memory itself, as a view
 /// of the resource made for that memory (on first use).
-pub(crate) fn placed_texture(view: &View) -> Option<View> {
+pub(crate) struct PlacedTexture {
+    pub(crate) view: View,
+    _resource: crate::object::Held,
+}
+
+pub(crate) fn placed_texture(view: &View) -> Option<PlacedTexture> {
     const BUFFER: u32 = 1;
     let View::Placed(false, resource, desc) = view else {
         return None;
@@ -1998,7 +2060,10 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     let texture = crate::resource::texture_at(address, resource)?;
-    Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
+    Some(PlacedTexture {
+        view: View::Shader(texture.get() as usize, desc[..10].try_into().ok()),
+        _resource: texture,
+    })
 }
 
 /// A null view of the kind `view` is, for a slot whose view the host
@@ -2178,6 +2243,50 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dynamic_placed_slot_pins_resource_until_release() {
+        if host().is_none() {
+            return;
+        }
+        let heap = HostHeap::root_views().expect("root host heap");
+        let slot = heap.dynamic(1).expect("dynamic slot");
+        let memory = vec![0u8; 1 << 20];
+        let address = memory.as_ptr() as u64;
+        let mut resource = [0u32; 14];
+        resource[0] = 3;
+        resource[4] = 4;
+        resource[6] = 4;
+        resource[7] = 1 | (1 << 16);
+        resource[8] = DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32;
+        resource[9] = 1;
+        let mut desc = [0u32; 16];
+        desc[0] = DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32;
+        desc[1] = D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32;
+        desc[2] = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        desc[5] = 1; // Texture2D.MipLevels (the union starts at word 4)
+        desc[10] = address as u32;
+        desc[11] = (address >> 32) as u32;
+        let view = View::Placed(false, resource, desc);
+        let held = crate::resource::texture_at(address, &resource).expect("placed resource");
+        let ptr = held.get();
+        assert!(heap.make_at(slot, &view));
+        // SAFETY: the cache, caller and dynamic slot still own this object.
+        assert_eq!(unsafe { crate::object::reference_count(ptr) }, 3);
+        drop(held);
+        // SAFETY: the cache and dynamic slot still own this object.
+        assert_eq!(unsafe { crate::object::reference_count(ptr) }, 2);
+        // SAFETY: read-only status query on the live device.
+        assert!(unsafe { host().unwrap().device.GetDeviceRemovedReason() }.is_ok());
+        heap.release(slot, 1);
+        // SAFETY: read-only status query on the live device.
+        assert!(unsafe { host().unwrap().device.GetDeviceRemovedReason() }.is_ok());
+        // SAFETY: the cache still owns this object.
+        assert_eq!(unsafe { crate::object::reference_count(ptr) }, 1);
+        crate::resource::forget_test_placed(address, resource);
+        // SAFETY: read-only status query on the live device.
+        assert!(unsafe { host().unwrap().device.GetDeviceRemovedReason() }.is_ok());
+    }
 
     #[test]
     fn bounded_raw_view_counts_only_complete_dwords() {

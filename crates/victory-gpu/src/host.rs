@@ -660,6 +660,9 @@ pub(crate) struct HostList {
     /// re-sync only the textures touched since the previous draw instead of
     /// walking every resident bindless texture on RT switches or copies.
     dirty_resources: Mutex<Vec<usize>>,
+    /// Synthetic placed resources named by this recording. Their pointer can
+    /// appear again in `dirty_resources` during a later bindless sync.
+    placed_resources: Mutex<std::collections::HashMap<usize, crate::object::Held>>,
     /// The list that runs those transitions just before this one.
     prelude: (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
     /// Memory handed out for the list's recording, kept until it is finished
@@ -1030,6 +1033,7 @@ impl Host {
                 shadow_states: Mutex::default(),
                 state_gen: std::sync::atomic::AtomicU64::new(0),
                 dirty_resources: Mutex::default(),
+                placed_resources: Mutex::default(),
                 prelude: (prelude_allocator, prelude),
                 kept_uploads: Mutex::default(),
                 kept_dynamic: Mutex::default(),
@@ -1720,6 +1724,15 @@ impl HostList {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        // Drop the pins outside the map lock: the last reference may run
+        // Resource::drop and invalidate descriptor heap trackers.
+        let placed = std::mem::take(
+            &mut *self
+                .placed_resources
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        drop(placed);
         self.pipelines
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1806,6 +1819,17 @@ impl HostList {
         wanted: u32,
         explicit: bool,
     ) -> Option<(&'static ID3D12Resource, u32)> {
+        {
+            let mut pins = self
+                .placed_resources
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !pins.contains_key(&(resource as usize))
+                && let Some(pin) = crate::resource::pin_placed(resource)
+            {
+                pins.insert(resource as usize, pin);
+            }
+        }
         let texture = crate::resource::host_resource(resource)?;
         let copy = crate::resource::host_copy(resource)?;
         self.mark_work();

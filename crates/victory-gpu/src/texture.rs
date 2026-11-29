@@ -1050,10 +1050,10 @@ mod tests {
         let written_host = crate::resource::host_resource(written).expect("host texture");
         let placed = crate::resource::texture_at(address, &words(DXGI_FORMAT_R32_FLOAT.0, 0))
             .expect("placed view");
-        let placed_host = crate::resource::host_resource(placed).expect("host texture");
-        assert_ne!(placed, written);
+        let placed_host = crate::resource::host_resource(placed.get()).expect("host texture");
+        assert_ne!(placed.get(), written);
         assert_eq!(
-            crate::resource::alias_of(placed),
+            crate::resource::alias_of(placed.get()),
             Some(written),
             "the view is found to lie over the texture the host writes"
         );
@@ -1260,9 +1260,9 @@ void read(uint3 id : SV_DispatchThreadID) {
             l.Dispatch(1, 1, 1);
         }
         // What a draw does for a view it samples.
-        let aliased = crate::texture::alias(&list, placed, written);
+        let aliased = crate::texture::alias(&list, placed.get(), written);
         assert!(aliased, "the written texture is copied into the view's");
-        crate::list::ensure_state(&list, placed, SHADER_RESOURCE);
+        crate::list::ensure_state(&list, placed.get(), SHADER_RESOURCE);
         // SAFETY: as above; the view's texture is now readable.
         unsafe {
             let l = &list.list;
