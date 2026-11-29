@@ -1106,7 +1106,7 @@ impl State {
         if (!uses_heap_srv && !uses_heap_uav) || self.heaps[0] == 0 {
             return;
         }
-        let Some(host) = crate::descriptor::heap(self.heaps[0] as This).host() else {
+        let Some(host) = crate::descriptor::heap(self.heaps[0] as This).activate_bindless() else {
             return;
         };
         // Off-element aligned copies and other special buffer views are not

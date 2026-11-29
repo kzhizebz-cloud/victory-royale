@@ -162,6 +162,11 @@ pub(crate) struct HostHeap {
     dynamic_slots: Mutex<super::DynamicSlots>,
     /// Leaf-only tracker of live SRV/UAV textures across title slots.
     tex_tracker: Mutex<TexTracker>,
+    /// Before a shader indexes ResourceHeap, placed views can stay null until
+    /// a root table explicitly asks for them. Activation fills all title
+    /// slots once, then future descriptor writes are mirrored immediately.
+    bindless_active: std::sync::atomic::AtomicBool,
+    bindless_ready: std::sync::OnceLock<()>,
 }
 
 #[cfg(feature = "diagnostics")]
@@ -381,6 +386,8 @@ impl HostHeap {
             refreshes: Mutex::new(HashMap::new()),
             dynamic_slots: Mutex::new(super::DynamicSlots::new(extra as usize)),
             tex_tracker: Mutex::new(TexTracker::new(sampler, count)),
+            bindless_active: std::sync::atomic::AtomicBool::new(false),
+            bindless_ready: std::sync::OnceLock::new(),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -506,6 +513,16 @@ impl HostHeap {
     /// when the host caps its size.
     pub(crate) fn count(&self) -> u32 {
         self.count
+    }
+
+    pub(crate) fn activate_bindless(&self, start: u64, step: u64) {
+        self.bindless_ready.get_or_init(|| {
+            self.bindless_active
+                .store(true, std::sync::atomic::Ordering::Release);
+            #[cfg(feature = "diagnostics")]
+            tracing::info!(slots = self.count, "activating bindless texture heap");
+            self.sync_slots(start, step, 0, self.count, true);
+        });
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
@@ -827,6 +844,16 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        self.mirror_inner(index, handle, for_draw, false)
+    }
+
+    fn mirror_inner(
+        &self,
+        index: u32,
+        handle: u64,
+        for_draw: bool,
+        from_sync: bool,
+    ) -> Option<View> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -858,7 +885,12 @@ impl HostHeap {
             return None;
         };
         if made[index as usize] != key {
-            let later = !for_draw && view.is_buffer();
+            let defer_placed = matches!(view, View::Placed(false, resource, _) if resource[0] != 1)
+                && !self
+                    .bindless_active
+                    .load(std::sync::atomic::Ordering::Acquire);
+            let later =
+                (!for_draw && view.is_buffer()) || (defer_placed && (!for_draw || from_sync));
             made[index as usize] = if later { 0 } else { key };
             let placed = (!later).then(|| placed_texture(&view)).flatten();
             let resolved = placed.as_ref().map_or(&view, |p| &p.view);
@@ -931,7 +963,7 @@ impl HostHeap {
         let mut mirrored = 0;
         for index in changed {
             let handle = start + u64::from(index) * step;
-            self.mirror(index, handle, for_draw);
+            self.mirror_inner(index, handle, for_draw, true);
             mirrored += 1;
         }
         mirrored
@@ -2295,6 +2327,52 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placed_slots_wait_for_use_and_bindless_activation_fills_the_heap() {
+        if host().is_none() {
+            return;
+        }
+        let title_heap = make_view_heap(2);
+        let title = crate::descriptor::heap(title_heap.0);
+        let backing = [vec![0u8; 1 << 20], vec![0u8; 1 << 20]];
+        let addresses = [backing[0].as_ptr() as u64, backing[1].as_ptr() as u64];
+        let mut resource = [0u32; 14];
+        resource[0] = 3;
+        resource[4] = 4;
+        resource[6] = 4;
+        resource[7] = 1 | (1 << 16);
+        resource[8] = DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32;
+        resource[9] = 1;
+        for (i, &address) in addresses.iter().enumerate() {
+            let mut desc = [0u32; 16];
+            desc[0] = DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32;
+            desc[1] = D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32;
+            desc[2] = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            desc[5] = 1;
+            desc[10] = address as u32;
+            desc[11] = (address >> 32) as u32;
+            crate::descriptor::create_placed_srv(
+                std::ptr::null(),
+                &resource,
+                &desc,
+                title.start + i as u64 * 32,
+            );
+        }
+        let heap = title.host().expect("host view heap");
+        assert!(heap.tex_tracker.lock().unwrap().live_srvs.is_empty());
+        assert_eq!(*heap.made.lock().unwrap(), [0, 0]);
+        assert!(heap.mirror(0, title.start, true).is_some());
+        assert_eq!(heap.tex_tracker.lock().unwrap().live_srvs.len(), 1);
+        title.activate_bindless();
+        assert_eq!(heap.tex_tracker.lock().unwrap().live_srvs.len(), 2);
+        // SAFETY: read-only status query on the live device.
+        assert!(unsafe { host().unwrap().device.GetDeviceRemovedReason() }.is_ok());
+        drop(title_heap);
+        for address in addresses {
+            crate::resource::forget_test_placed(address, resource);
+        }
+    }
 
     #[test]
     fn dynamic_placed_slot_pins_resource_until_release() {
