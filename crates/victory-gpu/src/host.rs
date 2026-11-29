@@ -987,10 +987,11 @@ impl Host {
     }
 
     /// Returns a finished, unreferenced host list to the pool up to
-    /// [`LIST_POOL_CAP`], releasing any kept upload blocks and dynamic slots
-    /// immediately.
+    /// [`LIST_POOL_CAP`]. Release the finished recording before pooling so an
+    /// idle list cannot retain its textures, buffers, closures or epoch.
     pub(crate) fn recycle_list(&self, list: HostList) {
-        list.release_kept();
+        list.discard_recording();
+        list.release_epoch();
         let mut pool = self.free_lists.lock().unwrap_or_else(|e| e.into_inner());
         if pool.len() < LIST_POOL_CAP {
             pool.push(list);
@@ -1701,9 +1702,9 @@ impl HostList {
         }
     }
 
-    /// Only after the list's last submission finished (every one is waited
-    /// for).
-    pub(crate) fn reset(&self) {
+    /// Discards CPU references from a recording that will never run again.
+    /// Its GPU work must have finished before these references are released.
+    fn discard_recording(&self) {
         self.release_kept();
         self.shadow_states
             .lock()
@@ -1725,6 +1726,12 @@ impl HostList {
             .clear();
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// Only after the list's last submission finished (every one is waited
+    /// for).
+    pub(crate) fn reset(&self) {
+        self.discard_recording();
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
@@ -4088,6 +4095,77 @@ mod tests {
         retire(counter);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         drop(idle);
+    }
+
+    #[test]
+    fn recycled_lists_release_recorded_resources_before_the_next_acquire() {
+        let _retire = isolated_retire_scope();
+        // An independent pool prevents another test from acquiring the list
+        // and accidentally releasing its old recording on our behalf.
+        let Ok(host) = create() else { return };
+        let list = host.new_list().expect("host list");
+        let (captured, dropped) = DropCounter::new();
+        list.defer_host(move || {
+            let _ = &captured;
+        });
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        let iid = ID3D12Resource::IID;
+        let null = std::ptr::null();
+        let mut texture = null;
+        assert_eq!(
+            crate::resource::create_committed(
+                null,
+                (&raw const heap).cast(),
+                0,
+                (&raw const desc).cast(),
+                0,
+                null.cast(),
+                (&raw const iid).cast(),
+                &mut texture,
+            ),
+            crate::object::S_OK
+        );
+        let copy = crate::resource::host_copy(texture).expect("host texture");
+        let weak = std::sync::Arc::downgrade(&copy);
+        list.transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+        drop(copy);
+        let release =
+            crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(texture, 0x10);
+        assert_eq!(release(texture), 0);
+        assert!(weak.upgrade().is_some(), "recording retains the texture");
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        list.close();
+        host.recycle_list(list);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1, "idle pool retained work");
+        assert!(weak.upgrade().is_none(), "idle pool retained a texture");
+        assert_eq!(host.free_lists.lock().unwrap().len(), 1);
+
+        let reused = host.acquire_list().expect("recycled list");
+        assert!(!reused.has_epoch());
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = ran.clone();
+        reused.defer_host(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+        });
+        reused.close();
+        host.execute(&[&reused]);
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
     }
 
     #[test]
