@@ -173,6 +173,12 @@ debug and trace logging, frame captures, and GPU diagnostics, build with
 cargo build --profile diag -p victory --features diagnostics   # target\diag\victory.exe
 ```
 
+Diagnostics builds log live bytes, peak bytes and allocation counts for resource
+backing memory, buffer shadows and texture staging alongside the periodic frame
+statistics. These counters follow allocation owners, including queued or retired
+objects. They cover selected runtime allocations, not process commit or total
+driver memory; their samples are independent and can overlap other memory reports.
+
 Unset a diagnostic override to return to its default. Choose paths outside the
 checkout for captures and dumps.
 

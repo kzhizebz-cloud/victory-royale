@@ -34,6 +34,8 @@ macro_rules! once {
 /// A texture's upload state: the staging buffer laid out as the host
 /// texture's subresources, and what was last detiled.
 pub(crate) struct Staging {
+    #[cfg(feature = "diagnostics")]
+    _tracked: crate::memory_stats::Allocation<'static>,
     buffer: ID3D12Resource,
     /// Bytes in the host mapping.
     size: u64,
@@ -625,6 +627,8 @@ fn staging(resource: This, texture: &ID3D12Resource, requested: u32) -> Option<A
     });
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     let s = Arc::new(Staging {
+        #[cfg(feature = "diagnostics")]
+        _tracked: crate::memory_stats::TEXTURE_STAGING.track(total),
         buffer,
         size: total,
         first,
