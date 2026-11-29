@@ -183,6 +183,9 @@ separately for GPU-writable and sample-only descriptions. These flags do not
 prove which passes actually wrote a texture. Local and non-local video memory
 usage and budgets are queried from DXGI for the host adapter. Allocation sizes,
 DXGI usage and process commit measure different things and must not be added.
+The `texture_placed_views` line is a subset of those host texture categories:
+it identifies copies made for shader views over title-owned memory. Do not add
+it to `texture_sampled` or `texture_targets` when comparing with DXGI usage.
 
 Unset a diagnostic override to return to its default. Choose paths outside the
 checkout for captures and dumps.

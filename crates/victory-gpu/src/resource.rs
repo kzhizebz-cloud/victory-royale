@@ -928,6 +928,8 @@ pub(crate) struct HostTexture {
     pub(crate) state: std::sync::atomic::AtomicU32,
     #[cfg(feature = "diagnostics")]
     _tracked: Option<crate::memory_stats::Allocation<'static>>,
+    #[cfg(feature = "diagnostics")]
+    placed_view: std::sync::OnceLock<crate::memory_stats::Allocation<'static>>,
 }
 
 #[cfg(windows)]
@@ -940,6 +942,8 @@ impl HostTexture {
         Self {
             #[cfg(feature = "diagnostics")]
             _tracked: crate::memory_stats::track_texture(_device, &texture),
+            #[cfg(feature = "diagnostics")]
+            placed_view: std::sync::OnceLock::new(),
             texture,
             state: state.into(),
         }
@@ -1480,9 +1484,15 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // create_at_address can succeed with no host texture (unsupported
     // format/flags): do not cache that failure, or the next call would
     // return Some with host == None (VIC-BT-027).
-    if resource(out).host().is_none() {
+    let Some(_host) = resource(out).host() else {
         object::release_boxed::<Resource>(out);
         return None;
+    };
+    #[cfg(feature = "diagnostics")]
+    if let Some(tracked) = &_host._tracked {
+        _host
+            .placed_view
+            .get_or_init(|| crate::memory_stats::PLACED_TEXTURES.track(tracked.bytes()));
     }
     map.insert((address, *desc), out as usize);
     placed_views().insert(out as usize);
