@@ -215,6 +215,45 @@ pub(crate) struct Plane {
     count: u32,
     resources: *const This,
 }
+
+/// Retail PresentX appends rectangle pointers, a color space and option
+/// words to each prefix; a second prefix starts at byte 72, not byte 24.
+#[cfg(windows)]
+#[repr(C)]
+struct RetailPlane {
+    prefix: Plane,
+    source_rects: *const (),
+    destination: *const (),
+    color_space: u32,
+    options: [u32; 7],
+}
+
+#[cfg(windows)]
+const _: () = assert!(size_of::<RetailPlane>() == 72);
+
+#[cfg(windows)]
+fn overlay_resource(parameters: *const Plane) -> Option<This> {
+    let second = parameters
+        .cast::<RetailPlane>()
+        .wrapping_add(1)
+        .cast::<u8>();
+    let mut prefix = [0; size_of::<Plane>()];
+    if !crate::host::read_into(second, &mut prefix) {
+        return None;
+    }
+    // SAFETY: copied bytes have the C prefix layout; no title pointer is
+    // dereferenced until the following guarded read validates its contents.
+    let plane = unsafe { prefix.as_ptr().cast::<Plane>().read_unaligned() };
+    let mut pointer = [0; size_of::<This>()];
+    if plane.count == 0
+        || plane.resources.is_null()
+        || !crate::host::read_into(plane.resources.cast(), &mut pointer)
+    {
+        return None;
+    }
+    let resource = usize::from_ne_bytes(pointer) as This;
+    crate::resource::is_resource(resource).then_some(resource)
+}
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
@@ -333,10 +372,10 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-/// Shows the first plane's first resource in our window.
+/// Shows the scene and optional premultiplied interface in our window.
 ///
-/// shortcut: one plane, no scaling or placement, the source expected in
-/// the common state.
+/// shortcut: only the first two retail planes are composed, each covering
+/// the output. Source rectangles, placement and further planes are not handled.
 extern "system" fn present(
     this: This,
     planes: u32,
@@ -357,15 +396,23 @@ extern "system" fn present(
         .map(|plane| unsafe { *plane.resources })
         .filter(|resource| !resource.is_null())
         .map(object::Held::new);
+    #[cfg(windows)]
+    let overlay = (planes > 1)
+        .then(|| overlay_resource(plane_parameters))
+        .flatten()
+        .filter(|over| resource.as_ref().is_none_or(|base| *over != base.get()))
+        .map(object::Held::new);
+    #[cfg(not(windows))]
+    let overlay = None;
     queue(this)
         .timeline
-        .submit(Op::Run(Box::new(move || show(resource))));
+        .submit(Op::Run(Box::new(move || show(resource, overlay))));
     S_OK
 }
 
 /// A present, once the queue's work before it has run: counts the frame
 /// and shows the plane's first resource.
-fn show(resource: Option<object::Held>) {
+fn show(resource: Option<object::Held>, overlay: Option<object::Held>) {
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -410,15 +457,30 @@ fn show(resource: Option<object::Held>) {
         const COPY_SOURCE: u32 = 0x800;
         let state = crate::resource::host_transition(resource, COPY_SOURCE)
             .map_or(COPY_SOURCE, |(_, before)| before);
-        let shown = host.present(texture, state, frame);
+        let overlay = overlay.as_ref().map(object::Held::get).and_then(|over| {
+            crate::resource::host_resource(over).map(|texture| {
+                let state = crate::resource::host_transition(over, COPY_SOURCE)
+                    .map_or(COPY_SOURCE, |(_, before)| before);
+                (over, texture, state)
+            })
+        });
+        let shown = match overlay {
+            Some((_, overlay, over_state)) => {
+                host.present_planes(texture, state, Some((overlay, over_state)), frame)
+            }
+            None => host.present(texture, state, frame),
+        };
         crate::resource::host_transition(resource, state);
+        if let Some((over, _, over_state)) = overlay {
+            crate::resource::host_transition(over, over_state);
+        }
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, state, shown);
         #[cfg(not(feature = "diagnostics"))]
         let _ = shown;
     }
     #[cfg(not(windows))]
-    let _ = resource;
+    let _ = (resource, overlay);
 }
 /// Diagnostics: logs a presented frame that is black after one that was
 /// not, with what was presented and how many draws ran since.
@@ -660,6 +722,96 @@ pub(crate) fn test_queue() -> (This, usize) {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    fn retail(resources: &[This]) -> RetailPlane {
+        RetailPlane {
+            prefix: Plane {
+                token: 0,
+                count: resources.len() as u32,
+                resources: resources.as_ptr(),
+            },
+            source_rects: std::ptr::null(),
+            destination: std::ptr::null(),
+            color_space: 0,
+            options: [0; 7],
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn overlay_uses_retail_stride_and_rejects_unreadable_or_nonresource_pointers() {
+        let resource = crate::resource::test_buffer(64);
+        let resources = [resource];
+        let mut planes = [retail(&[]), retail(&resources)];
+        assert_eq!(overlay_resource(&planes[0].prefix), Some(resource));
+        planes[1].prefix.count = 0;
+        assert_eq!(overlay_resource(&planes[0].prefix), None);
+        planes[1].prefix.count = 1;
+        planes[1].prefix.resources = std::ptr::dangling::<This>();
+        assert_eq!(overlay_resource(&planes[0].prefix), None);
+        let invalid = [std::ptr::dangling::<Object>()];
+        planes[1] = retail(&invalid);
+        assert_eq!(overlay_resource(&planes[0].prefix), None);
+        // Compact legacy prefixes must not be mistaken for retail planes.
+        let compact = std::array::from_fn::<_, 4, _>(|i| Plane {
+            token: 0,
+            count: u32::from(i == 1),
+            resources: resources.as_ptr(),
+        });
+        assert_eq!(overlay_resource(compact.as_ptr()), None);
+        assert_eq!(
+            slot::<extern "system" fn(This) -> u32>(resource, 0x10)(resource),
+            0
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_queued_present_holds_both_planes_after_caller_parameters_are_freed() {
+        type Sync = extern "system" fn(This, This, u64) -> HRESULT;
+        let null = std::ptr::null();
+        let desc = QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        };
+        let (mut waits, mut signals) = (null, null);
+        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut waits), S_OK);
+        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut signals), S_OK);
+        let (mut ready, mut done) = (null, null);
+        assert_eq!(
+            crate::fence::create(null, 0, 0, &crate::fence::FENCE_IIDS[0], &mut ready),
+            S_OK
+        );
+        assert_eq!(
+            crate::fence::create(null, 0, 0, &crate::fence::FENCE_IIDS[0], &mut done),
+            S_OK
+        );
+        let signal = |q: This| slot::<Sync>(q, signal_slot(q));
+        let wait = slot::<Sync>(waits, signal_slot(waits) + 8);
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        let base = crate::resource::test_buffer(64);
+        let overlay = crate::resource::test_buffer(64);
+        assert_eq!(wait(waits, ready, 1), S_OK);
+        {
+            let base_list = Box::new([base]);
+            let overlay_list = Box::new([overlay]);
+            let planes = Box::new([retail(&*base_list), retail(&*overlay_list)]);
+            assert_eq!(present(waits, 2, &planes[0].prefix, std::ptr::null()), S_OK);
+        }
+        assert_eq!(signal(waits)(waits, done, 1), S_OK);
+        for plane in [base, overlay] {
+            assert_eq!(slot::<extern "system" fn(This) -> u32>(plane, 8)(plane), 3);
+            assert_eq!(release(plane), 2);
+        }
+        assert_eq!(signal(signals)(signals, ready, 1), S_OK);
+        assert_eq!(slot::<extern "system" fn(This) -> u64>(done, 0x40)(done), 1);
+        for object in [base, overlay, waits, signals, ready, done] {
+            assert_eq!(release(object), 0);
+        }
+    }
 
     /// Where a queue's signal is: newer layouts have it two slots later.
     /// Another test may switch layouts while this one runs, so the queue's
