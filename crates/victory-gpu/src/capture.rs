@@ -294,7 +294,6 @@ mod show_tests {
 
 #[cfg(test)]
 mod presented_tests {
-    use std::sync::atomic::AtomicU32;
     use std::sync::{Arc, Mutex};
 
     use super::*;
@@ -385,10 +384,11 @@ mod presented_tests {
         let previous = SHOWN
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .replace(Arc::new(crate::resource::HostTexture {
-                texture: selected.clone(),
-                state: AtomicU32::new(D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32),
-            }));
+            .replace(Arc::new(crate::resource::HostTexture::new(
+                &host.device,
+                selected.clone(),
+                D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32,
+            )));
         let _restore = RestoreShown(previous);
         // SAFETY: these live targets were just cleared on this open list.
         unsafe {

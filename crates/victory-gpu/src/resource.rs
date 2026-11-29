@@ -906,10 +906,11 @@ impl Resource {
                     .as_ref()
                     .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
                 let (texture, state) = host_texture(&self.desc, state, clear)?;
-                Some(std::sync::Arc::new(HostTexture {
+                Some(std::sync::Arc::new(HostTexture::new(
+                    &crate::host::host()?.device,
                     texture,
-                    state: state.into(),
-                }))
+                    state,
+                )))
             })
             .as_ref()
     }
@@ -925,6 +926,24 @@ impl Resource {
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     pub(crate) state: std::sync::atomic::AtomicU32,
+    #[cfg(feature = "diagnostics")]
+    _tracked: Option<crate::memory_stats::Allocation<'static>>,
+}
+
+#[cfg(windows)]
+impl HostTexture {
+    pub(crate) fn new(
+        _device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        state: u32,
+    ) -> Self {
+        Self {
+            #[cfg(feature = "diagnostics")]
+            _tracked: crate::memory_stats::track_texture(_device, &texture),
+            texture,
+            state: state.into(),
+        }
+    }
 }
 
 /// Moves the host texture to `wanted` (a host texture state); the host
