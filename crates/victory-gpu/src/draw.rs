@@ -3347,8 +3347,18 @@ mod table_tests {
             state.set_targets(&list, &[handle], 0);
             // SAFETY: the open list has a live RTV in render-target state.
             unsafe {
-                list.list
-                    .ClearRenderTargetView(rtv, &[frame as f32 / 16.0, 0.0, 1.0, 1.0], None)
+                // Endpoint colors are exact UNORM values on every adapter;
+                // fractional values can differ by one byte after conversion.
+                list.list.ClearRenderTargetView(
+                    rtv,
+                    &[
+                        (frame & 1) as f32,
+                        ((frame >> 1) & 1) as f32,
+                        ((frame >> 2) & 1) as f32,
+                        1.0,
+                    ],
+                    None,
+                )
             };
             list.close();
             host.execute(&[&list]);
@@ -3363,7 +3373,13 @@ mod table_tests {
         let folder = crate::capture::folder().unwrap();
         assert_eq!(std::fs::read_dir(folder).unwrap().count(), 4);
         for frame in [5, 8, 9, 10] {
-            let expected = [((frame * 255 + 8) / 16) as u8, 0, 255, 255].repeat(16);
+            let expected = [
+                ((frame & 1) * 255) as u8,
+                (((frame >> 1) & 1) * 255) as u8,
+                (((frame >> 2) & 1) * 255) as u8,
+                255,
+            ]
+            .repeat(16);
             crate::capture::save(frame, 4, 4, 16, false, &expected);
             let dumped = folder.join(format!("frame-{frame}-00-{:?}-4x4-f28.png", target.0));
             let reference = folder.join(format!("frame-{frame}.png"));
