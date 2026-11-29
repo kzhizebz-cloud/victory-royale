@@ -178,6 +178,11 @@ backing memory, buffer shadows and texture staging alongside the periodic frame
 statistics. These counters follow allocation owners, including queued or retired
 objects. They cover selected runtime allocations, not process commit or total
 driver memory; their samples are independent and can overlap other memory reports.
+Host textures are also counted using the adapter's allocation requirements,
+separately for GPU-writable and sample-only descriptions. These flags do not
+prove which passes actually wrote a texture. Local and non-local video memory
+usage and budgets are queried from DXGI for the host adapter. Allocation sizes,
+DXGI usage and process commit measure different things and must not be added.
 
 Unset a diagnostic override to return to its default. Choose paths outside the
 checkout for captures and dumps.
