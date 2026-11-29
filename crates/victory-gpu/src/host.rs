@@ -705,6 +705,14 @@ pub(crate) struct HostList {
 
 impl Drop for HostList {
     fn drop(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        crate::resource::PLACED_LIST_PINS.fetch_sub(
+            self.placed_resources
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            Ordering::Relaxed,
+        );
         self.release_kept();
         self.release_epoch();
     }
@@ -1639,6 +1647,8 @@ impl HostList {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
         );
+        #[cfg(feature = "diagnostics")]
+        crate::resource::PLACED_LIST_PINS.fetch_sub(placed.len(), Ordering::Relaxed);
         drop(placed);
     }
 
@@ -1836,6 +1846,8 @@ impl HostList {
                 && let Some(pin) = crate::resource::pin_placed(resource)
             {
                 pins.insert(resource as usize, pin);
+                #[cfg(feature = "diagnostics")]
+                crate::resource::PLACED_LIST_PINS.fetch_add(1, Ordering::Relaxed);
             }
         }
         let texture = crate::resource::host_resource(resource)?;

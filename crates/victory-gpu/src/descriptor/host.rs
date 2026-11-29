@@ -164,6 +164,26 @@ pub(crate) struct HostHeap {
     tex_tracker: Mutex<TexTracker>,
 }
 
+#[cfg(feature = "diagnostics")]
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let fixed = self
+            .tex_tracker
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .placed_pins
+            .len();
+        let dynamic = self
+            .placed_dynamic
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        crate::resource::PLACED_FIXED_PINS.fetch_sub(fixed, Relaxed);
+        crate::resource::PLACED_DYNAMIC_PINS.fetch_sub(dynamic, Relaxed);
+    }
+}
+
 /// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), for
 /// device-removed reports: a shader indexing a heap past its end faults.
 static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
@@ -525,6 +545,9 @@ impl HostHeap {
                 .unwrap_or_else(|e| e.into_inner());
             (first..end).filter_map(|i| placed.remove(&i)).collect()
         };
+        #[cfg(feature = "diagnostics")]
+        crate::resource::PLACED_DYNAMIC_PINS
+            .fetch_sub(pins.len(), std::sync::atomic::Ordering::Relaxed);
         drop(pins);
         self.dynamic_slots
             .lock()
@@ -536,6 +559,7 @@ impl HostHeap {
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) -> bool {
         let placed = placed_texture(view);
+        let new_pin = placed.is_some();
         let resolved = placed.as_ref().map_or(view, |p| &p.view);
         let kept = make(resolved, self.cpu(index));
         if kept.is_none() {
@@ -562,6 +586,18 @@ impl HostHeap {
                 slots.remove(&index)
             }
         };
+        #[cfg(feature = "diagnostics")]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            if made && new_pin {
+                crate::resource::PLACED_DYNAMIC_PINS.fetch_add(1, Relaxed);
+            }
+            if old.is_some() {
+                crate::resource::PLACED_DYNAMIC_PINS.fetch_sub(1, Relaxed);
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = new_pin;
         drop(old);
         made
     }
@@ -932,8 +968,20 @@ impl HostHeap {
                 tracker.placed_pins.remove(&r)
             }
         });
+        #[cfg(feature = "diagnostics")]
+        if old_pin.is_some() {
+            crate::resource::PLACED_FIXED_PINS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if let (Some((r, _, _)), Some(pin)) = (new_entry, new_pin) {
-            tracker.placed_pins.entry(r).or_insert(pin);
+            match tracker.placed_pins.entry(r) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(pin);
+                    #[cfg(feature = "diagnostics")]
+                    crate::resource::PLACED_FIXED_PINS
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => drop(pin),
+            }
         }
         tracker.generation += 1;
         if let Some((res, _, _)) = new_entry {
@@ -973,6 +1021,10 @@ impl HostHeap {
             tracker.generation += 1;
         }
         let old_pin = tracker.placed_pins.remove(&resource);
+        #[cfg(feature = "diagnostics")]
+        if old_pin.is_some() {
+            crate::resource::PLACED_FIXED_PINS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
         drop(tracker);
         drop(old_pin);
     }

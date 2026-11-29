@@ -1480,6 +1480,16 @@ impl PlacedCache {
 #[cfg(windows)]
 static PLACED_TEXTURES: std::sync::Mutex<PlacedCache> = std::sync::Mutex::new(PlacedCache::new());
 
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) static PLACED_LIST_PINS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) static PLACED_FIXED_PINS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) static PLACED_DYNAMIC_PINS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Keep a fraction of the adapter's current local-memory budget for sampled
 /// placed views. Other textures, buffers and the presenter share that budget.
 #[cfg(windows)]
@@ -1646,6 +1656,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<object::Held>
                 limit,
                 entries,
                 evicted = removed.len(),
+                list_pins = PLACED_LIST_PINS.load(std::sync::atomic::Ordering::Relaxed),
+                fixed_pins = PLACED_FIXED_PINS.load(std::sync::atomic::Ordering::Relaxed),
+                dynamic_pins = PLACED_DYNAMIC_PINS.load(std::sync::atomic::Ordering::Relaxed),
                 "placed texture cache pressure"
             );
         }
