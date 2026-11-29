@@ -2147,7 +2147,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn placed_resource_stays_pinned_until_list_reset() {
+    fn placed_resource_stays_pinned_until_list_close() {
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -2171,8 +2171,10 @@ mod tests {
         drop(placed);
         // SAFETY: the cache and list still own the object.
         assert_eq!(unsafe { object::reference_count(ptr) }, 2);
-        // SAFETY: no commands are submitted; close before resetting D3D12.
-        unsafe { list.list.Close() }.expect("close list");
+        list.close();
+        // SAFETY: only the cache still owns the synthetic title resource;
+        // the list retains its host texture copy for any later submission.
+        assert_eq!(unsafe { object::reference_count(ptr) }, 1);
         list.reset();
         // SAFETY: the cache still owns the object.
         assert_eq!(unsafe { object::reference_count(ptr) }, 1);

@@ -1626,6 +1626,20 @@ impl HostList {
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        // `dirty_resources` is consulted only while recording. The GPU work
+        // now names host copies retained by `states` and descriptor slots,
+        // so its synthetic title resources need no pin until reset.
+        self.release_placed_pins();
+    }
+
+    fn release_placed_pins(&self) {
+        let placed = std::mem::take(
+            &mut *self
+                .placed_resources
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        drop(placed);
     }
 
     fn retire_state(&self) -> &Mutex<RetireState> {
@@ -1724,15 +1738,9 @@ impl HostList {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        // Drop the pins outside the map lock: the last reference may run
-        // Resource::drop and invalidate descriptor heap trackers.
-        let placed = std::mem::take(
-            &mut *self
-                .placed_resources
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        );
-        drop(placed);
+        // Drop pins outside their lock; Resource::drop may invalidate heap
+        // trackers when the cache has already given up its reference.
+        self.release_placed_pins();
         self.pipelines
             .lock()
             .unwrap_or_else(|e| e.into_inner())
