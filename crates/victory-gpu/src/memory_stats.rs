@@ -10,6 +10,7 @@ pub(crate) static BUFFER_SHADOWS: Counter = Counter::new();
 pub(crate) static TEXTURE_STAGING: Counter = Counter::new();
 static TEXTURE_TARGETS: Counter = Counter::new();
 static TEXTURE_SAMPLED: Counter = Counter::new();
+pub(crate) static PLACED_TEXTURES: Counter = Counter::new();
 
 pub(crate) struct Counter {
     bytes: AtomicU64,
@@ -40,6 +41,12 @@ impl Counter {
 pub(crate) struct Allocation<'a> {
     counter: &'a Counter,
     bytes: u64,
+}
+
+impl Allocation<'_> {
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
 }
 
 impl Drop for Allocation<'_> {
@@ -132,6 +139,8 @@ pub(crate) fn log() {
         ("texture_staging", &TEXTURE_STAGING),
         ("texture_targets", &TEXTURE_TARGETS),
         ("texture_sampled", &TEXTURE_SAMPLED),
+        // A subset of the texture categories above, not an additional cost.
+        ("texture_placed_views", &PLACED_TEXTURES),
     ] {
         tracing::info!(
             category,
