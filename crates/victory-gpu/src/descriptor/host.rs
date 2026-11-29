@@ -488,6 +488,28 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
+        let end = first.saturating_add(n).min(self.count + self.spare);
+        if first >= end {
+            return;
+        }
+        // A free slot is no longer an owner. Keep the range unavailable until
+        // both its resource and its submission-time refresh have been detached.
+        let resources: Vec<_> = {
+            let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            kept[first as usize..end as usize]
+                .iter_mut()
+                .filter_map(Option::take)
+                .collect()
+        };
+        let refreshes: Vec<_> = {
+            let mut refreshes = self.refreshes.lock().unwrap_or_else(|e| e.into_inner());
+            (first..end).filter_map(|i| refreshes.remove(&i)).collect()
+        };
+        // Other recorded or queued work can still name the old resources.
+        // Drop them only after those epochs complete, outside heap locks.
+        if !resources.is_empty() || !refreshes.is_empty() {
+            crate::host::retire((resources, refreshes));
+        }
         self.dynamic_slots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2295,6 +2317,94 @@ mod tests {
         heap.release(a, 50);
         assert_eq!(heap.dynamic(50), Some(4));
         assert_eq!(heap.dynamic(40), Some(4 + heap.spare - 40));
+    }
+
+    #[test]
+    fn released_dynamic_slots_drop_their_resources_and_refreshes() {
+        let _retire = crate::host::isolated_retire_scope();
+        let Some(heap) = HostHeap::new(false, 1) else {
+            return; // no host GPU
+        };
+        let first = heap.dynamic(2).unwrap();
+        let backing = vec![0u8; 4096];
+        let base = backing.as_ptr() as u64;
+        let keep = |index, offset| {
+            let shadow = crate::shadow::aligned(base + offset, 24).expect("aligned shadow");
+            let weak = Arc::downgrade(&shadow);
+            heap.keep(
+                index,
+                Kept::AliasedShadow {
+                    shadow,
+                    address: base + offset,
+                    len: 24,
+                },
+            );
+            weak
+        };
+        let canonical = keep(0, 0);
+        let released = keep(first, 32);
+        let neighbor = keep(first + 1, 64);
+        assert!(released.upgrade().is_some());
+        heap.release(first, 1);
+        assert!(
+            released.upgrade().is_none(),
+            "a free slot must not retain its shadow"
+        );
+        assert!(heap.kept.lock().unwrap()[first as usize].is_none());
+        assert!(!heap.refreshes.lock().unwrap().contains_key(&first));
+        assert!(
+            canonical.upgrade().is_some(),
+            "canonical slots remain owned"
+        );
+        assert!(
+            neighbor.upgrade().is_some(),
+            "other live dynamic slots remain owned"
+        );
+        heap.release(0, 1);
+        assert!(canonical.upgrade().is_some());
+        heap.release(first + 1, 1);
+        assert!(neighbor.upgrade().is_none());
+        let slots = heap.dynamic_slots.lock().unwrap();
+        assert!(!slots.taken[0] && !slots.taken[1]);
+    }
+
+    #[test]
+    fn released_dynamic_shadow_waits_for_recorded_work_then_drops_without_reuse() {
+        let _retire = crate::host::isolated_retire_scope();
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let heap = HostHeap::new(false, 1).expect("descriptor heap");
+        let first = heap.dynamic(1).unwrap();
+        let backing = vec![0u8; 4096];
+        let address = backing.as_ptr() as u64;
+        let weak = {
+            let shadow = crate::shadow::aligned(address, 24).expect("aligned shadow");
+            let weak = Arc::downgrade(&shadow);
+            heap.keep(
+                first,
+                Kept::AliasedShadow {
+                    shadow,
+                    address,
+                    len: 24,
+                },
+            );
+            weak
+        };
+        let list = host.new_list().expect("host list");
+        list.mark_work();
+        heap.release(first, 1);
+        assert!(
+            weak.upgrade().is_some(),
+            "recorded work still pins the old shadow"
+        );
+        assert!(!heap.refreshes.lock().unwrap().contains_key(&first));
+        list.close();
+        list.reset();
+        assert!(
+            weak.upgrade().is_none(),
+            "completion frees it without slot reuse"
+        );
     }
 
     /// A sampler heap past the host's limit is capped, not lost, and keeps
