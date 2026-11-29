@@ -28,6 +28,8 @@ use crate::watch::PAGE;
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
+    #[cfg(feature = "diagnostics")]
+    _tracked: crate::memory_stats::Allocation<'static>,
     pub(crate) buffer: ID3D12Resource,
     data: *mut u8,
     gpu: u64,
@@ -187,6 +189,9 @@ impl Shadow {
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         Shadow {
+            #[cfg(feature = "diagnostics")]
+            // SAFETY: buffer is a live host resource owned by this shadow.
+            _tracked: crate::memory_stats::BUFFER_SHADOWS.track(unsafe { buffer.GetDesc() }.Width),
             buffer,
             data,
             gpu,

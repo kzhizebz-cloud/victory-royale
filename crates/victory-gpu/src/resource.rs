@@ -686,6 +686,8 @@ fn place<'a>(
 
 /// Zeroed host memory standing in for GPU memory.
 pub(crate) struct Memory {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    _tracked: crate::memory_stats::Allocation<'static>,
     ptr: NonNull<u8>,
     layout: Layout,
     /// Set when the memory came from the title's allocator, with these
@@ -751,6 +753,8 @@ impl Memory {
         // SAFETY: the allocator handed out `size` bytes.
         unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
         Ok(Memory {
+            #[cfg(all(windows, feature = "diagnostics"))]
+            _tracked: crate::memory_stats::RESOURCE_BACKING.track(layout.size() as u64),
             ptr,
             layout,
             attributes: Some(attributes),
@@ -776,6 +780,8 @@ impl Memory {
         // SAFETY: the size is non-zero.
         let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(E_OUTOFMEMORY)?;
         Ok(Memory {
+            #[cfg(all(windows, feature = "diagnostics"))]
+            _tracked: crate::memory_stats::RESOURCE_BACKING.track(layout.size() as u64),
             ptr,
             layout,
             attributes: None,

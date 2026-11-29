@@ -51,6 +51,8 @@ mod indirect;
 #[cfg(test)]
 mod indirect_budget;
 pub mod list;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod memory_stats;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
