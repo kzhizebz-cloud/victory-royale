@@ -3063,6 +3063,7 @@ struct Presenter {
     hwnd: HWND,
     meter: Meter,
     last_present_issue: Option<HRESULT>,
+    composer: Option<crate::compose::Composer>,
 }
 
 /// A successful DXGI status may still mean nothing was presented.
@@ -3248,9 +3249,45 @@ impl Host {
     /// shown or the diagnostic probe has no reading. Otherwise diagnostics
     /// builds report whether the sampled pixels were black.
     pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
+        self.present_planes(texture, state, None, frame)
+    }
+
+    /// Composes the optional premultiplied interface over the scene. Both
+    /// resources retain their entry states after the synchronous submission.
+    pub(crate) fn present_planes(
+        &self,
+        texture: &ID3D12Resource,
+        state: u32,
+        overlay: Option<(&ID3D12Resource, u32)>,
+        frame: u64,
+    ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
-        let Some(format) = swap_format(desc.Format) else {
+        let planes = overlay
+            .filter(|(over, _)| *over != texture)
+            .and_then(|(over, state)| {
+                // SAFETY: the queue holds this live display-plane resource.
+                let overlay_desc = unsafe { over.GetDesc() };
+                Some((
+                    over,
+                    D3D12_RESOURCE_STATES(state as i32),
+                    crate::compose::view(&desc)?,
+                    crate::compose::view(&overlay_desc)?,
+                ))
+            });
+        if overlay.is_some() && planes.is_none() && overlay.is_some_and(|(over, _)| over != texture)
+        {
+            static UNSUPPORTED_PLANES: std::sync::Once = std::sync::Once::new();
+            UNSUPPORTED_PLANES.call_once(|| {
+                tracing::warn!("unsupported display-plane description; frame not composed")
+            });
+            return None;
+        }
+        let Some(format) = (if planes.is_some() {
+            Some(DXGI_FORMAT_R8G8B8A8_UNORM)
+        } else {
+            swap_format(desc.Format)
+        }) else {
             tracing::warn!(format = desc.Format.0, "cannot present this format");
             return None;
         };
@@ -3305,6 +3342,9 @@ impl Host {
             match resized {
                 Ok(()) => {
                     retry.reset();
+                    if p.format != format {
+                        p.composer = None;
+                    }
                     (p.width, p.height, p.format) = (width, height, format);
                 }
                 Err(e) => {
@@ -3322,6 +3362,21 @@ impl Host {
                             attempts = retry.attempts,
                             "swap chain not resized"
                         );
+                    }
+                    return None;
+                }
+            }
+        }
+        if planes.is_some() && p.composer.is_none() {
+            match crate::compose::Composer::new(self, format) {
+                Ok(composer) => {
+                    p.composer = Some(composer);
+                    tracing::info!("display output: compositing scene and interface planes");
+                }
+                Err(error) => {
+                    retry.failed(now);
+                    if retry.attempts == 1 {
+                        tracing::warn!(%error, "display-plane composer not created");
                     }
                     return None;
                 }
@@ -3358,7 +3413,45 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             let shown = false;
             if !shown {
-                list.CopyResource(&back, texture);
+                if let Some((over, over_state, base_format, overlay_format)) = planes {
+                    let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                    list.ResourceBarrier(&[
+                        transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, read),
+                        transition(over, over_state, read),
+                        transition(
+                            &back,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        ),
+                    ]);
+                    if let Err(error) = p.composer.as_mut()?.record(
+                        self,
+                        0,
+                        list,
+                        [(texture, base_format), (over, overlay_format)],
+                        &back,
+                        (width, height),
+                    ) {
+                        // Nothing was submitted; close before this slot can be reset.
+                        p.copy.close();
+                        retry.failed(now);
+                        if retry.attempts == 1 {
+                            tracing::warn!(%error, "display-plane composition refused");
+                        }
+                        return None;
+                    }
+                    list.ResourceBarrier(&[
+                        transition(texture, read, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transition(over, read, over_state),
+                        transition(
+                            &back,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        ),
+                    ]);
+                } else {
+                    list.CopyResource(&back, texture);
+                }
             }
             #[cfg(feature = "diagnostics")]
             let observed = crate::capture::read_presented(
@@ -3464,6 +3557,7 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
                 last_present_issue: None,
+                composer: None,
             };
             p.sync_color_space(display_hdr_info().is_some());
             Ok(p)
