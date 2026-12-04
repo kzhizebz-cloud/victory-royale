@@ -101,6 +101,15 @@ impl Held {
     }
 }
 
+/// Reads the reference count while the caller guarantees the allocation is
+/// live (for example, under a cache lock that owns one reference).
+///
+/// # Safety
+/// `this` must remain allocated until the load completes.
+pub(crate) unsafe fn reference_count(this: This) -> u32 {
+    unsafe { &*this }.refs.load(Ordering::Acquire)
+}
+
 impl Drop for Held {
     fn drop(&mut self) {
         // SAFETY: one of our objects; slot 2 of its table is `Release`.

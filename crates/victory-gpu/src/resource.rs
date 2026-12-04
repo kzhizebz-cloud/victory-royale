@@ -1251,6 +1251,7 @@ fn hand_out_resource(
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
+        placed_views().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
         #[cfg(feature = "diagnostics")]
         if self
             .host
@@ -1444,24 +1445,125 @@ pub(crate) extern "system" fn create_at_address(
     )
 }
 
-/// Textures the title placed in its own memory and views without a
-/// resource object (device 0x230, the title's streamed and
-/// interface textures), by address and description: a resource at that
-/// address, made the first time a draw reads one.
-/// shortcut: never released (one host texture per distinct address and
-/// description viewed); release them when the title unmaps or reuses the
-/// memory once streaming grows VRAM use.
+/// A host copy for a title-placed view, with its cache-owned COM reference.
 #[cfg(windows)]
-static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+#[derive(Clone, Copy)]
+struct PlacedEntry {
+    resource: usize,
+    bytes: u64,
+    last_use: u64,
+}
+
+#[cfg(windows)]
+struct PlacedCache {
+    entries: std::collections::BTreeMap<(u64, [u32; 14]), PlacedEntry>,
+    bytes: u64,
+    clock: u64,
+    next_scan: usize,
+}
+
+#[cfg(windows)]
+impl PlacedCache {
+    const fn new() -> Self {
+        Self {
+            entries: std::collections::BTreeMap::new(),
+            bytes: 0,
+            clock: 0,
+            next_scan: 0,
+        }
+    }
+}
+
+/// Textures the title placed in its own memory and viewed without a resource
+/// object, keyed by address and description. The cache holds one reference;
+/// recordings and descriptor slots pin resources they still name.
+#[cfg(windows)]
+static PLACED_TEXTURES: std::sync::Mutex<PlacedCache> = std::sync::Mutex::new(PlacedCache::new());
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) static PLACED_LIST_PINS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) static PLACED_FIXED_PINS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) static PLACED_DYNAMIC_PINS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Keep a fraction of the adapter's current local-memory budget for sampled
+/// placed views. Other textures, buffers and the presenter share that budget.
+#[cfg(windows)]
+fn placed_cache_limit() -> Option<u64> {
+    use windows::Win32::Graphics::Dxgi::*;
+    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let host = crate::host::host()?;
+        // SAFETY: read-only queries on the adapter used by the host device.
+        let adapter = unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).and_then(|factory| {
+                factory.EnumAdapterByLuid::<IDXGIAdapter3>(host.device.GetAdapterLuid())
+            })
+        }
+        .ok()?;
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: node zero is the default node of this device.
+        unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }
+            .ok()?;
+        (info.Budget > 0).then_some(info.Budget / 4)
+    })
+}
+
+/// Removes only old copies with no recording, descriptor slot or caller
+/// still naming them. The caller drops returned cache references
+/// after releasing the cache lock; Resource::drop takes other locks.
+#[cfg(windows)]
+fn evict_placed(cache: &mut PlacedCache, limit: u64) -> Vec<This> {
+    if cache.bytes <= limit || cache.entries.len() < cache.next_scan {
+        return Vec::new();
+    }
+    let mut candidates: Vec<_> = cache
+        .entries
+        .iter()
+        .map(|(key, entry)| (*key, entry.last_use))
+        .collect();
+    candidates.sort_unstable_by_key(|(_, last_use)| *last_use);
+    let mut removed = Vec::new();
+    for (key, _) in candidates {
+        if cache.bytes <= limit {
+            break;
+        }
+        let Some(entry) = cache.entries.get(&key).copied() else {
+            continue;
+        };
+        let ptr = entry.resource as This;
+        // SAFETY: the cache still owns one reference under this lock.
+        if unsafe { object::reference_count(ptr) } != 1 {
+            continue;
+        }
+        cache.entries.remove(&key);
+        cache.bytes = cache.bytes.saturating_sub(entry.bytes);
+        removed.push(ptr);
+    }
+    // If every entry is still in use, avoid rescanning the whole map on
+    // every subsequent creation. Growth remains visible in diagnostics.
+    cache.next_scan = if cache.bytes > limit {
+        cache.entries.len().saturating_add(64)
+    } else {
+        0
+    };
+    removed
+}
 
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
-pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&r) = map.get(&(address, *desc)) {
-        return Some(r as This);
+pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<object::Held> {
+    let mut cache = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    cache.clock = cache.clock.wrapping_add(1);
+    let now = cache.clock;
+    if let Some(entry) = cache.entries.get_mut(&(address, *desc)) {
+        entry.last_use = now;
+        return Some(object::Held::new(entry.resource as This));
     }
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
@@ -1494,26 +1596,113 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             .placed_view
             .get_or_init(|| crate::memory_stats::PLACED_TEXTURES.track(tracked.bytes()));
     }
-    map.insert((address, *desc), out as usize);
+    // SAFETY: a live texture made by the host device above.
+    let host_desc = unsafe { _host.texture.GetDesc() };
+    let bytes = crate::host::host().map_or(0, |h| {
+        // SAFETY: the one-element description belongs to this device.
+        let size = unsafe {
+            h.device
+                .GetResourceAllocationInfo(0, &[host_desc])
+                .SizeInBytes
+        };
+        if size == u64::MAX { 0 } else { size }
+    });
+    cache.entries.insert(
+        (address, *desc),
+        PlacedEntry {
+            resource: out as usize,
+            bytes,
+            last_use: now,
+        },
+    );
+    cache.bytes = cache.bytes.saturating_add(bytes);
     placed_views().insert(out as usize);
     #[cfg(feature = "diagnostics")]
-    if map.len().is_power_of_two() {
-        let addresses = map
+    if cache.entries.len().is_power_of_two() {
+        let addresses = cache
+            .entries
             .keys()
             .map(|(address, _)| address)
             .collect::<std::collections::BTreeSet<_>>()
             .len();
-        tracing::info!(entries = map.len(), addresses, "placed texture cache keys");
+        tracing::info!(
+            entries = cache.entries.len(),
+            addresses,
+            "placed texture cache keys"
+        );
     }
-    Some(out)
+    // Hold the new entry until eviction has finished inspecting the cache.
+    let held = object::Held::new(out);
+    let limit = placed_cache_limit();
+    let removed = limit
+        .map(|limit| evict_placed(&mut cache, limit))
+        .unwrap_or_default();
+    #[cfg(feature = "diagnostics")]
+    let pressure = limit.and_then(|limit| {
+        (cache.bytes > limit || !removed.is_empty()).then_some((
+            cache.bytes,
+            limit,
+            cache.entries.len(),
+        ))
+    });
+    drop(cache);
+    #[cfg(feature = "diagnostics")]
+    if let Some((resident_bytes, limit, entries)) = pressure {
+        static SWEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SWEEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                resident_bytes,
+                limit,
+                entries,
+                evicted = removed.len(),
+                list_pins = PLACED_LIST_PINS.load(std::sync::atomic::Ordering::Relaxed),
+                fixed_pins = PLACED_FIXED_PINS.load(std::sync::atomic::Ordering::Relaxed),
+                dynamic_pins = PLACED_DYNAMIC_PINS.load(std::sync::atomic::Ordering::Relaxed),
+                "placed texture cache pressure"
+            );
+        }
+    }
+    for resource in removed {
+        object::release_boxed::<Resource>(resource);
+    }
+    Some(held)
 }
 
-/// The resources [`texture_at`] made (never released, as they are).
+#[cfg(all(test, windows))]
+pub(crate) fn forget_test_placed(address: u64, desc: [u32; 14]) {
+    let entry = {
+        let mut cache = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = cache
+            .entries
+            .remove(&(address, desc))
+            .expect("test placed resource");
+        cache.bytes -= entry.bytes;
+        entry
+    };
+    object::release_boxed::<Resource>(entry.resource as This);
+}
+
+/// The resources currently made by [`texture_at`].
 #[cfg(windows)]
 fn placed_views() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
     static PLACED: std::sync::Mutex<std::collections::BTreeSet<usize>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
     PLACED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Pins a synthetic placed resource while a command list can still name it.
+/// The membership lock prevents its allocation from disappearing before
+/// `try_new` examines the reference count.
+#[cfg(windows)]
+pub(crate) fn pin_placed(this: This) -> Option<object::Held> {
+    let placed = placed_views();
+    if !placed.contains(&(this as usize)) {
+        return None;
+    }
+    // SAFETY: Resource::drop removes the pointer under `placed_views` before
+    // its Box can be deallocated.
+    unsafe { object::Held::try_new(this) }
 }
 
 /// Whether the host writes a texture described by `desc` (a render target,
@@ -1919,6 +2108,91 @@ mod tests {
             layout: 0,
             ..buffer(0)
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn placed_cache_evicts_only_unpinned_entries() {
+        let make = || {
+            let mut out = std::ptr::null();
+            assert_eq!(
+                create_committed(
+                    std::ptr::null(),
+                    &PROPERTIES,
+                    0,
+                    &buffer(256),
+                    0,
+                    std::ptr::null(),
+                    &RESOURCE_IIDS[0],
+                    &mut out,
+                ),
+                S_OK
+            );
+            out
+        };
+        let (first, second) = (make(), make());
+        let pinned = object::Held::new(first);
+        let mut cache = PlacedCache::new();
+        for (i, resource) in [first, second].into_iter().enumerate() {
+            cache.entries.insert(
+                (i as u64, [0; 14]),
+                PlacedEntry {
+                    resource: resource as usize,
+                    bytes: 1,
+                    last_use: i as u64,
+                },
+            );
+        }
+        cache.bytes = 2;
+        let removed = evict_placed(&mut cache, 1);
+        assert_eq!(removed, [second]);
+        assert_eq!(cache.bytes, 1);
+        for r in removed {
+            object::release_boxed::<Resource>(r);
+        }
+        drop(pinned);
+        cache.next_scan = 0;
+        let removed = evict_placed(&mut cache, 0);
+        assert_eq!(removed, [first]);
+        assert_eq!(cache.bytes, 0);
+        object::release_boxed::<Resource>(first);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn placed_resource_stays_pinned_until_list_close() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let memory = vec![0u8; 1 << 20];
+        let address = memory.as_ptr() as u64;
+        let mut words = [0u32; 14];
+        words[0] = 3; // 2D texture
+        words[4] = 4; // width
+        words[6] = 4; // height
+        words[7] = 1 | (1 << 16); // one layer, one level
+        words[8] = 28; // R8G8B8A8_UNORM
+        words[9] = 1; // one sample
+        let placed = texture_at(address, &words).expect("host placed texture");
+        let ptr = placed.get();
+        // SAFETY: the cache and `placed` each own a reference.
+        assert_eq!(unsafe { object::reference_count(ptr) }, 2);
+        let list = host.new_list().expect("host list");
+        list.transition(ptr, 0x40 | 0x80);
+        // SAFETY: the list now owns the third reference.
+        assert_eq!(unsafe { object::reference_count(ptr) }, 3);
+        drop(placed);
+        // SAFETY: the cache and list still own the object.
+        assert_eq!(unsafe { object::reference_count(ptr) }, 2);
+        list.close();
+        // SAFETY: only the cache still owns the synthetic title resource;
+        // the list retains its host texture copy for any later submission.
+        assert_eq!(unsafe { object::reference_count(ptr) }, 1);
+        list.reset();
+        // SAFETY: the cache still owns the object.
+        assert_eq!(unsafe { object::reference_count(ptr) }, 1);
+        forget_test_placed(address, words);
+        assert!(pin_placed(ptr).is_none());
     }
 
     fn heap(size: u64) -> This {

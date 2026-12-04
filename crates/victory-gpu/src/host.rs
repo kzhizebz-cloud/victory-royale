@@ -660,6 +660,9 @@ pub(crate) struct HostList {
     /// re-sync only the textures touched since the previous draw instead of
     /// walking every resident bindless texture on RT switches or copies.
     dirty_resources: Mutex<Vec<usize>>,
+    /// Synthetic placed resources named by this recording. Their pointer can
+    /// appear again in `dirty_resources` during a later bindless sync.
+    placed_resources: Mutex<std::collections::HashMap<usize, crate::object::Held>>,
     /// The list that runs those transitions just before this one.
     prelude: (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
     /// Memory handed out for the list's recording, kept until it is finished
@@ -702,6 +705,14 @@ pub(crate) struct HostList {
 
 impl Drop for HostList {
     fn drop(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        crate::resource::PLACED_LIST_PINS.fetch_sub(
+            self.placed_resources
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            Ordering::Relaxed,
+        );
         self.release_kept();
         self.release_epoch();
     }
@@ -1030,6 +1041,7 @@ impl Host {
                 shadow_states: Mutex::default(),
                 state_gen: std::sync::atomic::AtomicU64::new(0),
                 dirty_resources: Mutex::default(),
+                placed_resources: Mutex::default(),
                 prelude: (prelude_allocator, prelude),
                 kept_uploads: Mutex::default(),
                 kept_dynamic: Mutex::default(),
@@ -1622,6 +1634,22 @@ impl HostList {
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        // `dirty_resources` is consulted only while recording. The GPU work
+        // now names host copies retained by `states` and descriptor slots,
+        // so its synthetic title resources need no pin until reset.
+        self.release_placed_pins();
+    }
+
+    fn release_placed_pins(&self) {
+        let placed = std::mem::take(
+            &mut *self
+                .placed_resources
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        #[cfg(feature = "diagnostics")]
+        crate::resource::PLACED_LIST_PINS.fetch_sub(placed.len(), Ordering::Relaxed);
+        drop(placed);
     }
 
     fn retire_state(&self) -> &Mutex<RetireState> {
@@ -1720,6 +1748,9 @@ impl HostList {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        // Drop pins outside their lock; Resource::drop may invalidate heap
+        // trackers when the cache has already given up its reference.
+        self.release_placed_pins();
         self.pipelines
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1806,6 +1837,19 @@ impl HostList {
         wanted: u32,
         explicit: bool,
     ) -> Option<(&'static ID3D12Resource, u32)> {
+        {
+            let mut pins = self
+                .placed_resources
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !pins.contains_key(&(resource as usize))
+                && let Some(pin) = crate::resource::pin_placed(resource)
+            {
+                pins.insert(resource as usize, pin);
+                #[cfg(feature = "diagnostics")]
+                crate::resource::PLACED_LIST_PINS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         let texture = crate::resource::host_resource(resource)?;
         let copy = crate::resource::host_copy(resource)?;
         self.mark_work();

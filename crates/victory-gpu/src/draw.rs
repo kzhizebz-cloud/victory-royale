@@ -1106,7 +1106,7 @@ impl State {
         if (!uses_heap_srv && !uses_heap_uav) || self.heaps[0] == 0 {
             return;
         }
-        let Some(host) = crate::descriptor::heap(self.heaps[0] as This).host() else {
+        let Some(host) = crate::descriptor::heap(self.heaps[0] as This).activate_bindless() else {
             return;
         };
         // Off-element aligned copies and other special buffer views are not
@@ -2364,7 +2364,7 @@ fn readable(
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let first_mip = crate::descriptor::host::placed_first_mip(view);
-    let view = placed.as_ref().unwrap_or(view);
+    let view = placed.as_ref().map_or(view, |placed| &placed.view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if let Some((address, len)) = crate::descriptor::host::buffer_range(view)

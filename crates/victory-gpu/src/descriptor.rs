@@ -172,6 +172,14 @@ impl Heap {
             .as_ref()
     }
 
+    #[cfg(windows)]
+    pub(crate) fn activate_bindless(&self) -> Option<&host::HostHeap> {
+        let host = self.host()?;
+        let step = u64::from(increment(self.desc.kind)?);
+        host.activate_bindless(self.start, step);
+        Some(host)
+    }
+
     /// Resolve the buffer view selected by a shader root constant.
     #[cfg(windows)]
     pub(crate) fn selected_buffer(&self, index: u32) -> Option<host::BufferRead> {
